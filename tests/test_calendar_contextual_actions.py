@@ -236,6 +236,24 @@ class ContextualCalendarActionsTests(unittest.TestCase):
     def test_both_cannot_silently_approve_four_targets(self):
         self.assertIsNone(server.calendar_context_selection("both", self.events))
 
+    def test_changed_mutation_verb_does_not_approve_pending_delete(self):
+        self.discover()
+        with mock.patch.object(server, "google_calendar_delete_event") as delete:
+            reply = server.calendar_handle_pending(42, "update all")
+        self.assertIsNone(reply)
+        delete.assert_not_called()
+        self.assertIsNone(server.calendar_pending_get(42))
+        self.assertEqual(len(server.calendar_context_events_get(42)), 4)
+
+    def test_end_all_preserves_history_even_after_a_series_delete_proposal(self):
+        self.discover()
+        with mock.patch.object(server, "google_calendar_end_series", return_value={"id": "parent"}) as end, \
+             mock.patch.object(server, "google_calendar_delete_event") as delete:
+            reply = server.calendar_handle_pending(42, "end all")
+        self.assertEqual(end.call_count, 4)
+        delete.assert_not_called()
+        self.assertIn("Historical occurrences were preserved", reply)
+
     def test_future_only_bulk_delete_uses_parent_patch_and_preserves_history(self):
         with mock.patch.object(server, "calendar_context_now", return_value=("2026-12-15T10:00:00-06:00", "America/Monterrey")):
             server.calendar_prepare_action(42, {"intent": "delete", "action": {"targets": [

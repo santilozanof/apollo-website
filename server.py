@@ -17428,6 +17428,18 @@ def calendar_handle_pending(
         return None
 
     targets = pending.get("action", {}).get("targets")
+    # A new operation on the same objects is not approval of the old one.
+    # For example, "update all" must never approve a pending deletion.
+    verb = re.match(r"\s*(delete|remove|end|update|change|move)\b", str(user_message).lower()) if targets else None
+    if targets and verb:
+        requested_intent = "delete" if verb[1] in ("delete", "remove", "end") else "update"
+        if requested_intent != pending.get("intent"):
+            calendar_pending_clear(chat_id)
+            return None
+        if verb[1] == "end":
+            for target in targets:
+                if target.get("series_id"):
+                    target["scope"] = "future"
     if pending.get("stage") == "bulk_scope":
         value = str(user_message or "").lower().strip(" .!?")
         scope = ("future" if value in ("future", "future only", "future occurrences", "preserve history") else
