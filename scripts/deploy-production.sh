@@ -57,8 +57,10 @@ else
 fi
 systemctl daemon-reload
 systemctl start apollo-backend
+# Personal-data endpoints can correctly return 423 while tabs are locked.
+# The public policy endpoint verifies HTTP startup without bypassing the lock.
 for attempt in {1..30}; do
-  if curl --fail --silent http://127.0.0.1:8765/api/chats >/dev/null; then
+  if curl --fail --silent http://127.0.0.1:8765/api/security/state >/dev/null; then
     test "$(systemctl show hermes-gateway -p MainPID --value)" = "$(cat "$release_dir/hermes-pid")"
     printf '%s\n' "$previous" > /root/apollo-active-release
     echo 'Rollback verified; the current database and credentials were retained.'
@@ -111,11 +113,13 @@ for table,expected in json.loads((pathlib.Path(sys.argv[1])/'source-row-hashes.j
 PY
 systemctl daemon-reload
 systemctl start apollo-backend
+# Personal-data endpoints can correctly return 423 while tabs are locked.
+# The public policy endpoint verifies HTTP startup without bypassing the lock.
 for attempt in {1..30}; do
-  if curl --fail --silent http://127.0.0.1:8765/api/memory >/dev/null; then break; fi
+  if curl --fail --silent http://127.0.0.1:8765/api/security/state >/dev/null; then break; fi
   sleep 1
 done
-curl --fail --silent http://127.0.0.1:8765/api/memory > "$release_dir/memory-health.json"
+curl --fail --silent http://127.0.0.1:8765/api/security/state > "$release_dir/security-health.json"
 systemctl is-active --quiet apollo-backend apollo-web hermes-gateway
 test "$(systemctl show hermes-gateway -p MainPID --value)" = "$(cat "$release_dir/hermes-pid")"
 printf '%s\n' "$revision" > /root/apollo-active-release
