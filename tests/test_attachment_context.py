@@ -16,6 +16,16 @@ SERVER = Path(__file__).resolve().parents[1] / "server.py"
 
 
 def load_function(name, namespace):
+    # These AST unit fixtures isolate existing calendar behavior from storage
+    # and access probes; the full pipeline tests exercise the real helpers.
+    namespace.setdefault("calendar_check_write", lambda: None)
+    namespace.setdefault("calendar_yes", lambda _text: False)
+    namespace.setdefault("calendar_no", lambda _text: False)
+    namespace.setdefault("calendar_context_events_get", lambda _chat_id: [])
+    namespace.setdefault("calendar_context_events_set", lambda *_args: None)
+    namespace.setdefault("calendar_context_selection", lambda *_args: None)
+    namespace.setdefault("calendar_interpret_for_chat", lambda _chat_id, *args, **kwargs:
+                         namespace["calendar_interpret_message"](*args, **kwargs))
     tree = ast.parse(SERVER.read_text())
     node = next(
         item for item in tree.body

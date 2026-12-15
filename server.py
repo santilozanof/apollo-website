@@ -15277,6 +15277,296 @@ def calendar_pending_clear(chat_id):
     conn.close()
 
 
+def calendar_context_events_get(chat_id):
+    conn = db()
+    try:
+        conn.execute("""CREATE TABLE IF NOT EXISTS calendar_context_events (
+            chat_id INTEGER PRIMARY KEY, data TEXT NOT NULL,
+            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP)""")
+        row = conn.execute(
+            "SELECT data FROM calendar_context_events WHERE chat_id=?", (chat_id,)
+        ).fetchone()
+        conn.commit()
+        return json.loads(row["data"]) if row else []
+    finally:
+        conn.close()
+
+
+def calendar_context_events_set(chat_id, events):
+    # Replace the conversational selection, rather than accumulating unrelated
+    # targets forever. The legacy last-event record remains a singular fallback.
+    calendar_context_events_get(chat_id)
+    conn = db()
+    try:
+        conn.execute("""INSERT INTO calendar_context_events(chat_id,data)
+            VALUES (?,?) ON CONFLICT(chat_id) DO UPDATE SET
+            data=excluded.data, updated_at=CURRENT_TIMESTAMP""",
+            (chat_id, json.dumps(events, ensure_ascii=False)))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def calendar_check_write():
+    try:
+        capability = google_calendar_connection_status()
+    except Exception:
+        return "I couldn't verify Google Calendar access. Please try again."
+    if capability.get("can_write") is not True:
+        return ("Google Calendar changes are unavailable. Open Settings and "
+                "reconnect Google Calendar." if capability.get("reconnect") else
+                "I couldn't verify write access to Google Calendar. Please try again.")
+    return None
+
+
+def calendar_context_selection(message, targets):
+    """Resolve only bounded references to the stored selection, never the account."""
+    value = str(message or "").lower().strip(" .!?")
+    if not targets or re.search(r"\b(?:don't|do not|maybe|not sure)\b", value):
+        return None
+    if re.search(r"\bboth\b", value) and len(targets) != 2:
+        return None
+    if re.fullmatch(r"(?:delete|remove|update|change|move|end) (?:all|both)(?: of them)?", value) or value in {
+        "all", "both", "all of them", "the ones you said", "the ones you mentioned",
+        "the four recurring events you mentioned", "those events", "those series",
+    }:
+        return list(targets)
+    match = re.fullmatch(r"(?:(?:delete|remove|end) )?all except (.+)", value)
+    if match:
+        excluded = [t for t in targets if str(t.get("summary") or "").lower() == match[1]]
+        if len(excluded) == 1:
+            return [t for t in targets if t is not excluded[0]]
+    return None
+
+
+def calendar_context_followup(chat_id, message):
+    value = str(message or "").lower()
+    if any(word in value for word in ("routine", "habit", "skincare")):
+        return False
+    pending = calendar_pending_get(chat_id)
+    targets = (pending or {}).get("action", {}).get("targets") or calendar_context_events_get(chat_id)
+    if pending and (calendar_yes(message) or calendar_no(message)):
+        return True
+    selection = calendar_context_selection(message, targets)
+    if selection is not None:
+        return bool(pending or re.search(r"\b(?:delete|remove|update|change|move|end)\b", value)
+                    or all(e.get("mutation_result") == "deleted" for e in selection))
+    return bool(targets and re.search(
+        r"\b(?:delete|remove|move|change|rename|update|end)\b.*\b(?:them|those|both|all|ones)\b", value))
+
+
+def calendar_interpret_for_chat(chat_id, message, client_context, last_calendar_event=None):
+    context_events = calendar_context_events_get(chat_id)
+    result = calendar_interpret_message(
+        message, client_context, last_calendar_event=last_calendar_event,
+        context_events=[e for e in context_events if e.get("mutation_result") != "deleted"])
+    # Only API-backed events named by a structured selection or by the reply
+    # become contextual candidates. Assistant prose never supplies IDs/scopes.
+    events = result.get("_events") or []
+    action = result.get("action") or {}
+    ids = action.get("event_ids") or [t.get("event_id") for t in action.get("targets", [])]
+    reply = str(result.get("reply") or "").lower()
+    selected = [e for e in events if e.get("id") in ids or (
+        e.get("summary") and re.search(r"(?<!\w)" + re.escape(e["summary"].lower()) + r"(?!\w)", reply))]
+    if selected:
+        calendar_context_events_set(chat_id, selected)
+    # A mutation clarification must retain its candidates and operation, even
+    # if the interpreter omitted the optional structured action on that turn.
+    if result.get("intent") == "clarify" and selected:
+        operation = action.get("operation")
+        if not operation and re.search(r"\b(?:delete|remove|end)\b", message.lower()):
+            operation = "delete"
+        if operation in ("update", "delete"):
+            future = bool(re.search(r"\b(?:future|from now|going forward|stop|end|preserve history|keep (?:the )?past|historical)\b", message.lower()))
+            result["intent"] = operation
+            result["_selection_question"] = True
+            result["confirmation"] = result.get("reply")
+            result["action"] = {**action, "targets": [
+                {"event_id": e["id"], "calendar_id": e.get("calendarId") or "primary",
+                 "scope": "future" if future else "series" if (
+                     e.get("recurringEventId") or e.get("recurrence")) else "single"}
+                for e in selected]}
+    return result
+
+
+def calendar_mutation_targets(action, events):
+    requested = action.get("targets")
+    if requested is None:
+        requested = [{"event_id": item, "calendar_id": action.get("calendar_id"),
+                      "scope": action.get("scope")} for item in action.get("event_ids", [])]
+    targets, seen = [], set()
+    for item in requested:
+        matches = [e for e in events if e.get("id") == item.get("event_id") and (
+            not item.get("calendar_id") or (e.get("calendarId") or "primary") == item["calendar_id"])]
+        if len(matches) != 1:
+            raise ValueError("I couldn't uniquely match every target to a real calendar event.")
+        event = matches[0]
+        series = event.get("recurringEventId") or (event["id"] if event.get("recurrence") else None)
+        scope = item.get("scope") or action.get("scope") or ("series" if event.get("recurrence") else None)
+        if series and scope not in (None, "single", "series", "future"):
+            raise ValueError("Invalid recurring event scope")
+        scope = scope if series else "single"
+        key = (event.get("calendarId") or "primary", series if scope in ("series", "future") else event["id"])
+        if key in seen:
+            continue
+        seen.add(key)
+        targets.append({"event_id": event["id"], "calendar_id": key[0],
+                        "series_id": series, "scope": scope,
+                        "summary": event.get("summary") or "Untitled event", "event": event})
+    if not targets:
+        raise ValueError("I couldn't find any matching calendar events.")
+    return targets
+
+
+def calendar_prepare_multiple(chat_id, interpreted, events, client_context, approved=False):
+    action = dict(interpreted["action"])
+    try:
+        action["targets"] = calendar_mutation_targets(action, events)
+    except ValueError as error:
+        return str(error)
+    local_time, zone = calendar_context_now(client_context or {})
+    action["end_at"] = action.get("end_at") or local_time
+    action["time_zone"] = action.get("time_zone") or zone
+    if interpreted["intent"] == "update" and any(t["scope"] == "future" for t in action["targets"]):
+        return "Future-only updates are unavailable. Choose an occurrence or the whole series."
+    calendar_context_events_set(chat_id, [{**t["event"], "mutation_scope": t["scope"]} for t in action["targets"]])
+    pending = {"stage": "confirm", "intent": interpreted["intent"], "action": action}
+    if any(t["scope"] is None for t in action["targets"]):
+        pending["stage"] = "bulk_scope"
+        calendar_pending_set(chat_id, pending)
+        return ("For the repeating events, use just these occurrences, the whole series, or future occurrences (preserving history)?"
+                if interpreted["intent"] == "delete" else
+                "Update just these occurrences or the whole repeating series?")
+    if approved:
+        return calendar_execute_pending(pending, chat_id=chat_id)
+    labels = {"series": "entire series", "single": "this occurrence", "future": "future occurrences; preserve history"}
+    descriptions = [f'“{t["summary"]}” ({labels[t["scope"]]})' for t in action["targets"]]
+    confirmation = interpreted.get("confirmation") if interpreted.get("_selection_question") else None
+    pending["confirmation"] = confirmation or (
+        f'{interpreted["intent"].capitalize()} ' + ", ".join(descriptions) + "?")
+    calendar_pending_set(chat_id, pending)
+    return pending["confirmation"]
+
+
+def calendar_execute_multiple(pending, chat_id):
+    action = pending["action"]
+    results, failures, context = [], [], []
+    metadata = {"targets", "event_ids", "event_id", "calendar_id", "scope", "series_id", "end_at", "operation", "transformation"}
+    changes = {k: v for k, v in action.items() if k not in metadata and v is not None}
+    for target in action["targets"]:
+        try:
+            if pending["intent"] == "delete":
+                if target["scope"] == "future":
+                    google_calendar_end_series(target["series_id"], action["end_at"],
+                                               target["calendar_id"], action.get("time_zone") or "UTC")
+                else:
+                    google_calendar_delete_event(target["event_id"], scope=target["scope"],
+                        series_id=target["series_id"], calendar_id=target["calendar_id"])
+            else:
+                if target["scope"] == "future":
+                    raise ValueError("Future-only updates are not supported; choose an occurrence or the whole series.")
+                payload = changes
+                if action.get("transformation"):
+                    transformation = action["transformation"]
+                    if transformation.get("type") != "shift_hours":
+                        raise ValueError("Unsupported calendar transformation")
+                    payload = calendar_shift_event_payload(target["event"], transformation.get("hours"), action.get("time_zone"))
+                updated = google_calendar_update_event(target["event_id"], payload, scope=target["scope"],
+                    series_id=target["series_id"], calendar_id=target["calendar_id"])
+                if not updated or not updated.get("id"):
+                    raise RuntimeError("Google Calendar returned no updated event")
+                context.append(updated)
+            results.append(target)
+            if pending["intent"] == "delete":
+                context.append({**target["event"], "mutation_scope": target["scope"],
+                                "mutation_result": "ended" if target["scope"] == "future" else "deleted"})
+        except Exception as error:
+            failures.append({"target": target, "error": str(error)})
+    if chat_id is not None:
+        calendar_context_events_set(chat_id, context + [f["target"]["event"] for f in failures])
+        if results and pending["intent"] == "delete":
+            calendar_last_event_clear(chat_id)
+        if context and pending["intent"] == "update":
+            calendar_last_event_set(chat_id, context[-1])
+    messages = []
+    for scope in ("series", "single", "future"):
+        group = [t for t in results if t["scope"] == scope]
+        if not group:
+            continue
+        verb = "Ended future occurrences for" if scope == "future" else "Deleted" if pending["intent"] == "delete" else "Updated"
+        noun = "recurring series" if scope in ("series", "future") else "events"
+        messages.append(f'{verb} {len(group)} {noun}: ' + ", ".join(t["summary"] for t in group) + ".")
+    reply = " ".join(messages) or "No calendar changes completed."
+    if any(t["scope"] == "future" for t in results):
+        reply += " Historical occurrences were preserved."
+    if failures:
+        reply += " Failed: " + "; ".join(f'{f["target"]["summary"]}: {f["error"]}' for f in failures) + "."
+    return reply
+
+
+def google_calendar_end_series(series_id, end_at, calendar_id="primary", time_zone="UTC"):
+    """Trim the actual parent recurrence; never DELETE historical occurrences."""
+    parent = google_calendar_get_event(series_id, calendar_id=calendar_id)
+    start = parent.get("start") or {}
+    zone = ZoneInfo(start.get("timeZone") or time_zone)
+    cutoff = datetime.fromisoformat(str(end_at).replace("Z", "+00:00"))
+    if cutoff.tzinfo is None:
+        cutoff = cutoff.replace(tzinfo=zone)
+    all_day = bool(start.get("date"))
+    parent_start = datetime.fromisoformat((start.get("dateTime") or start["date"]).replace("Z", "+00:00"))
+    if parent_start.tzinfo is None:
+        parent_start = parent_start.replace(tzinfo=zone)
+    if parent_start >= cutoff:
+        if any(line.startswith("RDATE") for line in parent.get("recurrence") or []):
+            raise ValueError("Check this series' additional dates before ending it before its start")
+        google_calendar_delete_event(series_id, scope="series", series_id=series_id, calendar_id=calendar_id)
+        return {**parent, "status": "cancelled"}
+    until = ((cutoff.astimezone(zone) - timedelta(microseconds=1)).strftime("%Y%m%d") if all_day
+             else (cutoff.astimezone(timezone.utc) - timedelta(seconds=1)).strftime("%Y%m%dT%H%M%SZ"))
+    recurrence = []
+    for line in parent.get("recurrence") or []:
+        if line.startswith("RDATE"):
+            header, dates = line.split(":", 1)
+            rdate_zone = next((p[5:] for p in header.split(";") if p.startswith("TZID=")), None)
+            kept = []
+            for value in dates.split(","):
+                fmt = "%Y%m%d" if len(value) == 8 else "%Y%m%dT%H%M%SZ" if value.endswith("Z") else "%Y%m%dT%H%M%S"
+                stamp = datetime.strptime(value, fmt).replace(tzinfo=(timezone.utc if value.endswith("Z") else ZoneInfo(rdate_zone) if rdate_zone else zone))
+                if stamp < cutoff:
+                    kept.append(value)
+            if kept:
+                recurrence.append(header + ":" + ",".join(kept))
+            continue
+        if not line.startswith("RRULE:"):
+            if not line.startswith("EXDATE"):
+                raise ValueError("Ending this recurrence format is not supported")
+            recurrence.append(line)
+            continue
+        parts = line[6:].split(";")
+        # Expand only finite COUNT rules to preserve their original last date.
+        if any(p.startswith("COUNT=") for p in parts):
+            from dateutil.rrule import rrulestr
+            last = rrulestr(line, dtstart=parent_start).before(cutoff)
+            if last is None:
+                raise ValueError("No occurrence precedes the requested cutoff")
+            finite_until = last.strftime("%Y%m%d") if all_day else last.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            parts = [p for p in parts if not p.startswith("COUNT=")]
+            parts.append("UNTIL=" + finite_until)
+        previous = next((p[6:] for p in parts if p.startswith("UNTIL=")), None)
+        if previous:
+            until_value = min(previous, until)
+        else:
+            until_value = until
+        recurrence.append("RRULE:" + ";".join(p for p in parts if not p.startswith("UNTIL=")) + ";UNTIL=" + until_value)
+    if not any(line.startswith(("RRULE:", "RDATE")) for line in recurrence):
+        raise ValueError("No supported recurring series found")
+    event = google_calendar_api_request("PATCH", event_id=series_id,
+        body={"recurrence": recurrence}, calendar_id=calendar_id)
+    if not event or not event.get("id"):
+        raise RuntimeError("Google Calendar returned no ended series")
+    return clean_google_event(event, calendar_id)
+
+
 def calendar_clean_json(text):
     value = str(
         text or ""
@@ -15506,6 +15796,8 @@ def calendar_maybe_related(
             " undo ",
             " edit ",
             " update ",
+            " end ",
+            " stop ",
         )
 
         if any(
@@ -15638,7 +15930,8 @@ def calendar_chat_events(
 def calendar_interpret_message(
     user_message,
     client_context,
-    last_calendar_event=None
+    last_calendar_event=None,
+    context_events=None,
 ):
     local_time, time_zone = (
         calendar_context_now(
@@ -15668,6 +15961,12 @@ def calendar_interpret_message(
     events = calendar_chat_events(
         time_zone
     )
+    known = {(e.get("calendarId") or "primary", e.get("id")) for e in events}
+    for event in list(context_events or []) + ([last_calendar_event] if last_calendar_event else []):
+        key = (event.get("calendarId") or "primary", event.get("id"))
+        if event.get("id") and key not in known:
+            events.append(event)
+            known.add(key)
 
     # This is account/backend state, never inferred from the number of events
     # present in model context. The deterministic bulk route bypasses Hermes
@@ -15860,6 +16159,20 @@ class requests; if that set is not unambiguous, clarify instead of guessing.
 16. calendar_capability is shared account state, not per-message state. If it
 says can_write=true, never claim that Calendar cannot be modified from this
 chat. If a real execution later fails, Apollo will report that API failure.
+
+17. For multiple creates use action.events = [complete create actions]. For
+multiple updates or deletes use action.targets = [{"event_id": "real ID",
+"calendar_id": "real calendar ID", "scope": "single|series|future"}].
+Shared update fields live on action. Each target must identify a supplied real
+event. Resolve plural references against contextual_calendar_events. Never
+substitute a single event for a multi-event request. For a clarification about
+which of several events to mutate, keep action.operation = "delete|update"
+and action.targets for ALL candidates so the next answer can select them.
+"All" selects the candidate set, independently of recurrence scope. "Series"
+deletes its history too; "end", "stop", "from now on", "future only", and
+"preserve history" use scope=future for deletes and an ISO end_at cutoff.
+For a query/clarification, action.event_ids may list the real events discussed.
+Do not offer future-only updates: only single and series updates are supported.
 """
         },
         {
@@ -15878,6 +16191,7 @@ chat. If a real execution later fails, Apollo will report that API failure.
                         user_message,
                     "last_calendar_event":
                         last_calendar_event,
+                    "contextual_calendar_events": context_events or [],
                     "upcoming_calendar_events":
                         events
                 },
@@ -16330,7 +16644,9 @@ def batch_update_calendar_events(events, transformation, fallback_time_zone="UTC
                 scope="single",
                 calendar_id=event.get("calendarId")
             )
-            successes.append(updated or event)
+            if not updated or not updated.get("id"):
+                raise RuntimeError("Google Calendar returned no updated event")
+            successes.append(updated)
         except GoogleCalendarReadOnlyError as error:
             failures.append({
                 "id": event.get("id"),
@@ -16458,6 +16774,20 @@ def calendar_prepare_action(
         "_events",
         []
     )
+    unavailable = calendar_check_write()
+    if unavailable:
+        return unavailable
+
+    if intent == "create" and isinstance(action.get("events"), list):
+        return calendar_execute_pending({"intent": intent, "action": action}, chat_id=chat_id)
+    if intent in ("update", "delete") and (
+        "targets" in action or ("event_ids" in action and not action.get("transformation"))
+        or (intent == "delete" and action.get("scope") == "future")
+    ):
+        if "targets" not in action and "event_ids" not in action:
+            action["targets"] = [dict(action)]
+        return calendar_prepare_multiple(chat_id, interpreted, events, client_context,
+                                         approved=server_approved)
 
     # A user-level bulk instruction can target many independent Google
     # events. Resolve and retain the complete set once, then the pending
@@ -16575,10 +16905,9 @@ def calendar_prepare_action(
             or ""
         ).strip()
 
-        existing = calendar_find_event(
-            events,
-            event_id
-        )
+        candidates = [e for e in events if e.get("id") == event_id and (
+            not action.get("calendar_id") or (e.get("calendarId") or "primary") == action["calendar_id"])]
+        existing = candidates[0] if len(candidates) == 1 else None
 
         # The event Apollo just created/edited may be a recurring
         # parent event. Google's expanded event list contains its
@@ -16592,6 +16921,9 @@ def calendar_prepare_action(
             )
             and last_calendar_event.get("id")
                 == event_id
+            and not candidates
+            and (not action.get("calendar_id") or
+                 action["calendar_id"] == (last_calendar_event.get("calendarId") or "primary"))
         ):
             existing = last_calendar_event
 
@@ -16602,10 +16934,10 @@ def calendar_prepare_action(
             )
 
         action["calendar_id"] = (
-            action.get("calendar_id")
-            or existing.get("calendarId")
+            existing.get("calendarId")
             or "primary"
         )
+        action["series_id"] = None
 
         recurring_id = existing.get(
             "recurringEventId"
@@ -16774,17 +17106,41 @@ def calendar_execute_pending(
             {}
         )
     )
+    unavailable = calendar_check_write()
+    if unavailable:
+        return unavailable
+    if isinstance(action.get("targets"), list):
+        return calendar_execute_multiple(pending, chat_id)
+    if intent == "create" and isinstance(action.get("events"), list):
+        created, failures = [], []
+        for item in action["events"]:
+            try:
+                event = google_calendar_create_event({**item,
+                    "_idempotency_key": calendar_create_idempotency_key(chat_id, item)})
+                if not event or not event.get("id"):
+                    raise RuntimeError("Google Calendar returned no created event")
+                created.append(event)
+            except Exception as error:
+                failures.append(f'{item.get("summary") or "Untitled event"}: {error}')
+        calendar_context_events_set(chat_id, [event for event in created if event])
+        if created:
+            calendar_last_event_set(chat_id, created[-1])
+        return (f"Added {len(created)} calendar events." +
+                (" Failed: " + "; ".join(failures) + "." if failures else ""))
 
     if intent == "create":
         event = google_calendar_create_event(
             action
         )
+        if not event or not event.get("id"):
+            raise RuntimeError("Google Calendar returned no created event")
 
         if chat_id is not None:
             calendar_last_event_set(
                 chat_id,
                 event
             )
+            calendar_context_events_set(chat_id, [event])
 
         title = (
             event.get("summary")
@@ -16852,12 +17208,15 @@ def calendar_execute_pending(
             series_id=series_id,
             calendar_id=calendar_id
         )
+        if not event or not event.get("id"):
+            raise RuntimeError("Google Calendar returned no updated event")
 
         if chat_id is not None:
             calendar_last_event_set(
                 chat_id,
                 event
             )
+            calendar_context_events_set(chat_id, [event])
 
         title = (
             event.get("summary")
@@ -16906,6 +17265,7 @@ def calendar_execute_pending(
             calendar_last_event_clear(
                 chat_id
             )
+            calendar_context_events_set(chat_id, [])
 
         if scope == "series":
             return (
@@ -17060,15 +17420,58 @@ def calendar_handle_pending(
     )
 
     if not pending:
+        prior_selection = calendar_context_selection(user_message, calendar_context_events_get(chat_id))
+        if prior_selection and all(e.get("mutation_result") == "deleted" for e in prior_selection):
+            return f"Those {len(prior_selection)} calendar events were already deleted."
+
+    if not pending:
         return None
 
+    targets = pending.get("action", {}).get("targets")
+    if pending.get("stage") == "bulk_scope":
+        value = str(user_message or "").lower().strip(" .!?")
+        scope = ("future" if value in ("future", "future only", "future occurrences", "preserve history") else
+                 "single" if value in ("single", "just these occurrences", "these occurrences") else
+                 "series" if value in ("series", "the whole series", "whole series", "all", "delete all") else None)
+        if scope:
+            if scope == "future" and pending["intent"] != "delete":
+                return "Future-only updates are unavailable. Choose an occurrence or the whole series."
+            for target in targets:
+                if target["scope"] is None:
+                    target["scope"] = scope
+            try:
+                return calendar_execute_pending(pending, chat_id=chat_id)
+            finally:
+                calendar_pending_clear(chat_id)
+        if calendar_no(user_message):
+            calendar_pending_clear(chat_id)
+            return "Okay — I left your calendar unchanged."
+        selection = calendar_context_selection(user_message, targets)
+        if selection is not None:
+            pending["action"]["targets"] = selection
+            calendar_pending_set(chat_id, pending)
+        return ("Choose just these occurrences, the whole series, or future occurrences (preserving history)."
+                if pending["intent"] == "delete" else
+                "Update just these occurrences or the whole repeating series?")
+    selection = calendar_context_selection(user_message, targets)
+    if targets and re.search(r"\bboth\b", str(user_message).lower()) and len(targets) != 2:
+        return f"There are {len(targets)} listed calendar targets. Which two do you mean?"
+    if targets and selection is None and re.search(r"\bexcept\b", str(user_message).lower()):
+        return "I couldn't uniquely match that exclusion. Which of the listed events should I leave?"
+    if selection is not None and pending.get("stage") == "confirm":
+        pending["action"]["targets"] = selection
+        try:
+            return calendar_execute_pending(pending, chat_id=chat_id)
+        finally:
+            calendar_pending_clear(chat_id)
 
-    interpreted = (
-        calendar_interpret_pending_reply(
-            user_message,
-            pending
-        )
-    )
+
+    if calendar_yes(user_message):
+        interpreted = {"decision": "confirm"}
+    elif calendar_no(user_message):
+        interpreted = {"decision": "cancel"}
+    else:
+        interpreted = calendar_interpret_pending_reply(user_message, pending)
 
     decision = interpreted.get(
         "decision",
@@ -17120,44 +17523,8 @@ def calendar_handle_pending(
         )
 
 
-        # Delete remains destructive even after scope is known.
-        if (
-            pending.get("intent")
-            == "delete"
-        ):
-
-            pending["stage"] = "confirm"
-
-            calendar_pending_set(
-                chat_id,
-                pending
-            )
-
-
-            if decision == "single":
-
-                return (
-                    pending.get(
-                        "confirmation"
-                    )
-                    or (
-                        "Delete just this occurrence?"
-                    )
-                )
-
-
-            return (
-                pending.get(
-                    "confirmation"
-                )
-                or (
-                    "Delete the whole repeating series?"
-                )
-            )
-
-
-        # For updates, choosing the recurring scope supplied
-        # the final missing piece of information, so execute now.
+        # Choosing scope supplies the final missing detail of the already
+        # requested mutation. Execute it without another confirmation.
         try:
 
             response = (
@@ -17196,7 +17563,8 @@ def calendar_handle_pending(
 
     if stage == "confirm":
 
-        if decision == "confirm":
+        if decision == "confirm" or (decision == "series" and (
+            targets or pending.get("action", {}).get("scope") == "series")):
 
             try:
 
@@ -17537,7 +17905,8 @@ def apollo_calendar_chat(
             )
 
 
-        interpreted = calendar_interpret_message(
+        interpreted = calendar_interpret_for_chat(
+            chat_id,
             interpreter_message,
             client_context,
             last_calendar_event=
@@ -17673,7 +18042,7 @@ def apollo_calendar_chat(
         and not calendar_maybe_related(
             user_message,
             has_calendar_context=bool(
-                last_calendar_event
+                last_calendar_event or calendar_context_events_get(chat_id)
             )
         )
         and not (
@@ -17690,7 +18059,8 @@ def apollo_calendar_chat(
         return None
 
 
-    interpreted = calendar_interpret_message(
+    interpreted = calendar_interpret_for_chat(
+        chat_id,
         calendar_message,
         client_context,
         last_calendar_event=
@@ -25749,6 +26119,11 @@ class ApolloHandler(BaseHTTPRequestHandler):
                 "planning_mode",
                 "fallback",
             )
+
+            if calendar_context_followup(chat_id, user_message):
+                turn_plan = {**turn_plan, "intent": "explicit_action",
+                             "primary_domain": "calendar", "calendar": True,
+                             "action_authorized": True}
 
             if turn_plan.get('intent') != 'explicit_action' and (
                 any(turn_plan.get(key) for key in ('calendar', 'tasks', 'spotify', 'whoop', 'connections', 'history_query', 'memory_query', 'research_query'))

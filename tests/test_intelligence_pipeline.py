@@ -56,7 +56,7 @@ class PipelineTests(unittest.TestCase):
             conn.close()
         return chat, identifier
 
-    def turn(self, prompt, plan=None, coordinator=None, chat_id=None):
+    def turn(self, prompt, plan=None, coordinator=None, chat_id=None, client_context=None):
         chat_id = chat_id or self.chat()
         captured = []
         def stream(messages):
@@ -69,7 +69,7 @@ class PipelineTests(unittest.TestCase):
             generate_chat_title=lambda *_:'Memory fixture',
             apollo_schedule_chat_title=lambda *_: None,
             ask_hermes=coordinator or (lambda *_a, **_k: '{"calls":[],"done":true}')):
-            status, raw = request('POST', f'/api/chats/{chat_id}/messages', {'content':prompt, 'client_context':{'time_zone':'Europe/Zurich'}})
+            status, raw = request('POST', f'/api/chats/{chat_id}/messages', {'content':prompt, 'client_context':{'time_zone':'Europe/Zurich', **(client_context or {})}})
         self.assertEqual(status, 200)
         output = events(raw)
         self.assertEqual(output[-1]['type'], 'done')
@@ -176,7 +176,8 @@ class PipelineTests(unittest.TestCase):
         prompt = 'Look at my Spotify listening history and tell me my top 10 artists this week, how many plays each has, and recommend 5 underground artists based on my taste.'
         self.assertTrue(intelligence.personal_music_history_request(prompt))
         with mock.patch.object(server, 'apollo_context_spotify', side_effect=AssertionError('playback is not history')):
-            captured, _ = self.turn(prompt, plan={'intent':'personal_query','primary_domain':'spotify','spotify':True})
+            captured, _ = self.turn(prompt, plan={'intent':'personal_query','primary_domain':'spotify','spotify':True},
+                                    client_context={'local_time':'2026-10-27T12:00:00+01:00'})
         evidence = next(m['content'] for m in captured if 'VERIFIED TOOL CONTEXT' in m['content'])
         self.assertIn('spotify_history_read', evidence)
         self.assertIn('Aster', evidence)
@@ -345,6 +346,7 @@ class PipelineTests(unittest.TestCase):
 
     def test_model_approval_flag_cannot_bypass_calendar_confirmation(self):
         with mock.patch.multiple(server, calendar_is_batch_action=lambda _:True,
+            google_calendar_connection_status=lambda: {'can_write': True},
             calendar_context_now=lambda _:('now','Europe/Zurich'),
             calendar_resolve_batch_events=lambda *_a, **_k:[{'id':'fixture'}],
             calendar_execute_pending=lambda *_a, **_k:self.fail('untrusted model approval executed'),

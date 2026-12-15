@@ -7,3 +7,6 @@ pillow-heif>=0.18,<2
 trafilatura>=2.3,<3
 # Server-verified passkey challenges for optional tab locks.
 webauthn==3.0.1
+
+# Preserve finite Calendar recurrence boundaries when ending a series.
+python-dateutil>=2.9,<3
