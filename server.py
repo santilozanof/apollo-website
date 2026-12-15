@@ -16765,6 +16765,8 @@ def calendar_prepare_action(
         action,
         dict
     ):
+        if intent in ("create", "update", "delete"):
+            return "I need a valid calendar action before I can make that change."
         return (
             interpreted.get("reply")
             or "I need a little more detail."
@@ -27005,7 +27007,10 @@ class ApolloHandler(BaseHTTPRequestHandler):
                     f"Handler failed: {error}"
                 )
 
-                calendar_reply = None
+                calendar_reply = (
+                    "I couldn't verify completion of that calendar operation. "
+                    "Please check your calendar before retrying."
+                )
 
 
             if calendar_reply is not None:

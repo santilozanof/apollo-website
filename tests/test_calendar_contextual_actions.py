@@ -171,6 +171,13 @@ class ContextualCalendarActionsTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "returned no"):
                     server.calendar_execute_pending({"intent": intent, "action": {"event_id": "event-0"}})
 
+    def test_unexecuted_mutation_cannot_use_a_model_success_reply(self):
+        for intent in ("create", "update", "delete"):
+            reply = server.calendar_prepare_action(42, {"intent": intent, "action": None,
+                "reply": "Done — I changed your calendar."})
+            self.assertIn("valid calendar action", reply)
+            self.assertNotIn("Done", reply)
+
     def test_capability_checked_before_proposal_and_again_before_execution(self):
         with mock.patch.object(server, "google_calendar_connection_status", return_value={"can_write": False, "reconnect": True}):
             reply = self.discover_unavailable()
